@@ -31,8 +31,7 @@ const loading = ref(true)
 const populating = ref(false)
 const closing = ref(false)
 const showCloseConfirm = ref(false)
-const preparingClose = ref(false)
-const salariesChanged = ref(0)
+const recalculating = ref(false)
 // Tap-to-edit amount sheet
 const editingExpense = ref(null)
 const editAmount = ref('')
@@ -92,24 +91,28 @@ function nextMonth() {
 }
 
 async function loadData() {
+  const month = currentMonth.value
   loading.value = true
   try {
     const [expData, incData, vr, status, cum] = await Promise.all([
-      listMonthlyExpenses(currentMonth.value),
-      listAdditionalIncome(currentMonth.value),
-      getMonthlyVRRevenue(currentMonth.value),
-      getMonthStatus(currentMonth.value),
-      getCumulativeFinanceThroughMonth(currentMonth.value),
+      listMonthlyExpenses(month),
+      listAdditionalIncome(month),
+      getMonthlyVRRevenue(month),
+      getMonthStatus(month),
+      getCumulativeFinanceThroughMonth(month),
     ])
+    if (month !== currentMonth.value) return false
     expenses.value = expData
     income.value = incData
     vrRevenue.value = vr
     monthStatus.value = status
     cumulative.value = cum
+    return true
   } catch (e) {
     toast.error('Failed to load data')
+    return false
   } finally {
-    loading.value = false
+    if (month === currentMonth.value) loading.value = false
   }
 }
 
@@ -151,8 +154,15 @@ async function saveAmount() {
   }
   savingAmount.value = true
   try {
-    await updateExpense(expense.id, { amount: newAmount })
-    expense.amount = newAmount
+    const changes = { amount: newAmount }
+    // A manually entered payment may not include the generated overtime estimate.
+    if (expense.type === 'salary' && newAmount !== Number(expense.amount)) {
+      const paidLabel = expense.description.replace(/ - Salary \(\d+h \d+m OT = \+[\d,]+ KES\)$/, ' - Salary (amount paid)')
+      if (paidLabel !== expense.description) changes.description = paidLabel
+    }
+    const saved = await updateExpense(expense.id, changes)
+    expense.amount = saved.amount
+    expense.description = saved.description
     editingExpense.value = null
     await refreshCumulative()
     toast.success('Amount updated')
@@ -199,22 +209,31 @@ async function handleDeleteIncome(id) {
   }
 }
 
-/**
- * Before showing the close confirmation, bring salary rows up to date with
- * the month's final overtime, so the totals shown are the ones that get closed.
- */
-async function openCloseConfirm() {
-  preparingClose.value = true
+async function handleRecalculateSalaries() {
+  const month = currentMonth.value
+  const ok = await confirm({
+    title: `Recalculate salaries for ${monthLabel.value}?`,
+    message: 'This will replace saved amounts for active employees with their current base salary plus recorded overtime. It will also add missing salaries.',
+    confirmLabel: 'Recalculate',
+  })
+  if (!ok || month !== currentMonth.value || isClosed.value) return
+  recalculating.value = true
   try {
-    const { updated, added } = await recalculateSalaries(currentMonth.value)
-    salariesChanged.value = updated + added
-    await loadData()
-    showCloseConfirm.value = true
+    const { updated, added } = await recalculateSalaries(month)
+    toast.success(updated + added ? 'Salaries recalculated' : 'Salaries are already up to date')
   } catch (e) {
     toast.error(e.message || 'Failed to update salaries')
   } finally {
-    preparingClose.value = false
+    // Individual salary writes may have succeeded even if another failed.
+    await loadData()
+    recalculating.value = false
   }
+}
+
+async function openCloseConfirm() {
+  // Reload saved expenses without changing payroll, even if the user cancels.
+  const loaded = await loadData()
+  if (loaded && !isClosed.value) showCloseConfirm.value = true
 }
 
 async function handleCloseMonth() {
@@ -255,7 +274,7 @@ onMounted(loadData)
   <div>
     <!-- Month picker -->
     <div class="flex items-center justify-between mb-6">
-      <button @click="prevMonth" class="p-2 text-gray-400 hover:text-gray-600">
+      <button @click="prevMonth" :disabled="recalculating || closing" class="p-2 text-gray-400 hover:text-gray-600">
         <svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M15 19l-7-7 7-7"/></svg>
       </button>
       <div class="text-center">
@@ -264,13 +283,13 @@ onMounted(loadData)
           Closed {{ formatInstantDate(monthStatus.closed_at) }}
         </span>
       </div>
-      <button @click="nextMonth" class="p-2 text-gray-400 hover:text-gray-600">
+      <button @click="nextMonth" :disabled="recalculating || closing" class="p-2 text-gray-400 hover:text-gray-600">
         <svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M9 5l7 7-7 7"/></svg>
       </button>
     </div>
 
     <!-- Loading -->
-    <div v-if="loading" class="flex justify-center py-12">
+    <div v-if="loading || recalculating" class="flex justify-center py-12">
       <div class="w-10 h-10 border-4 border-purple/30 border-t-purple rounded-full animate-spin" />
     </div>
 
@@ -380,8 +399,16 @@ onMounted(loadData)
         </div>
 
         <!-- Salaries -->
-        <div v-if="salaryExpenses.length > 0" class="mb-3">
-          <p class="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-2 px-1">Salaries</p>
+        <div v-if="salaryExpenses.length || (isAdmin && !isClosed && expenses.length)" class="mb-3">
+          <div class="flex items-center justify-between mb-2 px-1">
+            <p class="text-xs font-semibold text-gray-400 uppercase tracking-wider">Salaries</p>
+            <button
+              v-if="isAdmin && !isClosed"
+              type="button"
+              class="text-sm font-medium text-purple hover:underline py-2"
+              @click="handleRecalculateSalaries"
+            >Recalculate salaries</button>
+          </div>
           <div class="bg-white rounded-xl shadow-soft overflow-hidden">
             <div
               v-for="exp in salaryExpenses"
@@ -521,10 +548,10 @@ onMounted(loadData)
       <div v-if="!isClosed && expenses.length > 0" class="mt-8">
         <button
           @click="openCloseConfirm"
-          :disabled="preparingClose"
+          :disabled="savingAmount || populating"
           class="w-full bg-blue-950 text-white font-semibold py-3 rounded-xl text-base hover:bg-blue-900 transition-colors disabled:opacity-50"
         >
-          {{ preparingClose ? 'Updating salaries...' : 'Close Month' }}
+          Close Month
         </button>
       </div>
       <div v-if="isClosed" class="mt-8">
@@ -549,10 +576,10 @@ onMounted(loadData)
           <div class="absolute inset-0 bg-black/50" @click="showCloseConfirm = false" />
           <div class="relative bg-white rounded-2xl shadow-strong w-full max-w-sm p-6 text-center">
             <h3 class="text-lg font-bold text-gray-900 mb-2">Close {{ monthLabel }}?</h3>
-            <p class="text-sm text-gray-500 mb-4">No further edits will be allowed after closing.</p>
-            <p v-if="salariesChanged > 0" class="text-xs text-blue-900 bg-blue-50 rounded-lg p-2 mb-4">
-              {{ salariesChanged }} salary row{{ salariesChanged > 1 ? 's were' : ' was' }} updated with this month's overtime.
-              Manual changes to salary amounts were replaced.
+            <p class="text-sm text-gray-500 mb-4">Reopen the month to make further edits.</p>
+            <p class="text-xs text-blue-900 bg-blue-50 rounded-lg p-2 mb-4">
+              <template v-if="salaryExpenses.length">Closing keeps the saved salary amounts. To include new overtime, cancel and choose Recalculate salaries first.</template>
+              <template v-else>No salaries are included in these expenses.</template>
             </p>
 
             <div class="bg-gray-50 rounded-xl p-3 mb-4 text-sm space-y-1">
@@ -586,7 +613,9 @@ onMounted(loadData)
         <form class="relative bg-white rounded-2xl shadow-strong w-full max-w-sm p-6" @submit.prevent="saveAmount">
           <h3 id="edit-amount-title" class="text-lg font-bold text-gray-900">Edit amount</h3>
           <p class="text-sm text-gray-500 mt-1 mb-4">{{ editingExpense.description }}</p>
-          <label for="edit-amount" class="block text-xs font-medium text-gray-500 mb-1">Amount (KES)</label>
+          <label for="edit-amount" class="block text-xs font-medium text-gray-500 mb-1">
+            {{ editingExpense.type === 'salary' ? 'Amount paid' : 'Amount' }} (KES)
+          </label>
           <input
             id="edit-amount"
             v-model="editAmount"
