@@ -67,18 +67,43 @@ export function sumAttendance(records) {
   )
 }
 
-/**
- * monthly_expenses salary rows for a month: base salary + overtime pay.
- * `attendance` = that month's completed rows ({ employee_id, overtime_hours }).
- */
-export function buildSalaryRows({ month, employees, attendance, hourlyRate }) {
-  const overtimeByEmployee = {}
+/** Sum completed shifts at the four-decimal precision stored by attendance. */
+export function overtimeByEmployee(attendance) {
+  const hours = new Map()
   for (const a of attendance) {
-    overtimeByEmployee[a.employee_id] = (overtimeByEmployee[a.employee_id] || 0) + Number(a.overtime_hours || 0)
+    const total = (hours.get(a.employee_id) || 0) + Number(a.overtime_hours || 0)
+    hours.set(a.employee_id, Number(total.toFixed(4)))
   }
+  return hours
+}
 
+// Apply the salary expense to base first. Later payments settle only overtime
+// and stay in their own expense months for financial reporting.
+export function salaryBreakdown(expense, payroll) {
+  const name = expense.profiles?.full_name || expense.description
+  const totalPaid = Number(expense.amount)
+  const row = { expense, name, totalPaid }
+  if (!payroll || !expense.profile_id || expense.profiles?.salary == null) return row
+
+  const base = Number(expense.profiles.salary)
+  const hours = payroll.hours.get(expense.profile_id) || 0
+  const earned = overtimePay(hours, payroll.hourlyRate)
+  const payments = (payroll.payments || []).filter((p) => p.salary_expense_id === expense.id)
+  const separatePaid = Number(payments.reduce((sum, p) => sum + Number(p.amount), 0).toFixed(2))
+  const includedPaid = Math.min(earned, Math.max(0, Number((totalPaid - base).toFixed(2))))
+  const paid = Number((includedPaid + separatePaid).toFixed(2))
+  return {
+    ...row, base, hours, earned, totalEarned: base + earned, payments, separatePaid, includedPaid, paid,
+    totalPaid: Number((totalPaid + separatePaid).toFixed(2)),
+    due: Math.max(0, Number((earned - paid).toFixed(2))),
+  }
+}
+
+/** Monthly salary expenses, including overtime from completed shifts. */
+export function buildSalaryRows({ month, employees, attendance, hourlyRate }) {
+  const hours = overtimeByEmployee(attendance)
   return employees.map((e) => {
-    const otHours = overtimeByEmployee[e.id] || 0
+    const otHours = hours.get(e.id) || 0
     const otPay = overtimePay(otHours, hourlyRate)
     const description = otHours > 0
       ? `${e.full_name} - Salary (${formatHours(otHours)} OT = +${otPay.toLocaleString('en-KE')} KES)`

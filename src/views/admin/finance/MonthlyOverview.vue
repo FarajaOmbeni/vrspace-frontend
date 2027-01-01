@@ -6,10 +6,13 @@ import {
   listMonthlyExpenses, populateMonth, deleteExpense, updateExpense,
   listAdditionalIncome, deleteAdditionalIncome,
   getMonthStatus, getMonthlyVRRevenue, getCumulativeFinanceThroughMonth, closeMonth, reopenMonth,
-  recalculateSalaries,
+  recalculateSalaries, getMonthlyOvertime,
 } from '@/services/financeService'
-import { formatPrice, formatInstantDate } from '@/utils/format'
-import { monthStartOf } from '@/utils/date'
+import { formatPrice, formatInstantDate, formatHours } from '@/utils/format'
+import { monthStartOf, todayEAT } from '@/utils/date'
+import { overtimeByEmployee, salaryBreakdown } from '@/utils/payroll'
+import OvertimePaymentDialog from './OvertimePaymentDialog.vue'
+import SalarySection from './SalarySection.vue'
 import { financeTotals } from '@/utils/finance'
 import { toast } from 'vue-sonner'
 import { useConfirm } from '@/composables/useConfirm'
@@ -35,6 +38,7 @@ const recalculating = ref(false)
 // Tap-to-edit amount sheet
 const editingExpense = ref(null)
 const editAmount = ref('')
+const editOvertime = ref('')
 const editError = ref('')
 const savingAmount = ref(false)
 const { confirm } = useConfirm()
@@ -45,6 +49,10 @@ const cumulative = ref(null)
 const isClosed = computed(() => monthStatus.value?.is_closed)
 
 const salaryExpenses = computed(() => expenses.value.filter((e) => e.type === 'salary'))
+const overtimeExpenses = computed(() => expenses.value.filter((e) => e.type === 'overtime'))
+const recordingOvertime = ref(null)
+const payroll = ref(null)
+const salaryRows = computed(() => salaryExpenses.value.map((exp) => salaryBreakdown(exp, payroll.value)))
 const recurringExpenses = computed(() => expenses.value.filter((e) => e.type === 'recurring'))
 const oneOffExpenses = computed(() => expenses.value.filter((e) => e.type === 'one_off'))
 const writeOffExpenses = computed(() => expenses.value.filter((e) => e.type === 'write_off'))
@@ -94,14 +102,20 @@ async function loadData() {
   const month = currentMonth.value
   loading.value = true
   try {
-    const [expData, incData, vr, status, cum] = await Promise.all([
+    const [expData, incData, vr, status, cum, overtime] = await Promise.all([
       listMonthlyExpenses(month),
       listAdditionalIncome(month),
       getMonthlyVRRevenue(month),
       getMonthStatus(month),
       getCumulativeFinanceThroughMonth(month),
+      getMonthlyOvertime(month).catch(() => null),
     ])
     if (month !== currentMonth.value) return false
+    payroll.value = overtime && {
+      hourlyRate: overtime.hourlyRate,
+      payments: overtime.payments,
+      hours: overtimeByEmployee(overtime.attendance),
+    }
     expenses.value = expData
     income.value = incData
     vrRevenue.value = vr
@@ -114,6 +128,13 @@ async function loadData() {
   } finally {
     if (month === currentMonth.value) loading.value = false
   }
+}
+
+async function paymentRecorded() {
+  recordingOvertime.value = null
+  toast.success('Overtime payment recorded')
+  payroll.value = null
+  await loadData()
 }
 
 async function refreshCumulative() {
@@ -137,10 +158,36 @@ async function handlePopulate() {
   }
 }
 
+const payment = computed(() => {
+  const expense = editingExpense.value
+  if (expense?.type !== 'salary') return null
+  return salaryBreakdown({ ...expense, amount: editAmount.value }, payroll.value)
+})
+
+// Keep invalid input visible for validation instead of silently capping the
+// displayed overtime while adding a larger number to the saved total.
+function setOvertimePaid(event) {
+  const input = event.target
+  editOvertime.value = input.value
+  if (!input.validity.valid) {
+    editError.value = 'Enter overtime between 0 and the unpaid amount, to two decimal places.'
+    return
+  }
+  editAmount.value = (payment.value.base + Number(input.value)).toFixed(2)
+  editError.value = ''
+}
+
+function setTotalPaid(event) {
+  editAmount.value = event.target.value
+  editOvertime.value = payment.value?.includedPaid ?? ''
+  editError.value = ''
+}
+
 function openAmountEditor(expense) {
   if (!isAdmin.value || isClosed.value) return
   editingExpense.value = expense
   editAmount.value = String(Number(expense.amount))
+  editOvertime.value = payment.value?.includedPaid ?? ''
   editError.value = ''
 }
 
@@ -148,7 +195,7 @@ async function saveAmount() {
   const expense = editingExpense.value
   const raw = String(editAmount.value).trim()
   const newAmount = Number(raw)
-  if (raw === '' || Number.isNaN(newAmount) || newAmount < 0) {
+  if (raw === '' || !Number.isFinite(newAmount) || newAmount < 0) {
     editError.value = 'Enter an amount of 0 or more'
     return
   }
@@ -176,15 +223,21 @@ async function saveAmount() {
 async function handleDeleteExpense(id) {
   const exp = expenses.value.find((e) => e.id === id)
   const ok = await confirm({
-    title: 'Delete this expense?',
-    message: exp ? `${exp.description} — ${formatPrice(exp.amount)} KES` : '',
+    title: exp?.type === 'overtime' ? 'Remove overtime payment?' : 'Delete this expense?',
+    message: exp ? `${exp.description} — ${formatPrice(exp.amount)} KES` +
+      (exp.type === 'overtime' ? '. This restores the outstanding balance for the month worked.' : '') : '',
     confirmLabel: 'Delete',
   })
   if (!ok) return
   try {
     await deleteExpense(id)
     expenses.value = expenses.value.filter((e) => e.id !== id)
-    await refreshCumulative()
+    if (exp?.type === 'overtime') {
+      payroll.value = null
+      await loadData()
+    } else {
+      await refreshCumulative()
+    }
     toast.success('Expense deleted')
   } catch (e) {
     toast.error(e.message || 'Failed to delete')
@@ -213,7 +266,7 @@ async function handleRecalculateSalaries() {
   const month = currentMonth.value
   const ok = await confirm({
     title: `Recalculate salaries for ${monthLabel.value}?`,
-    message: 'This will replace saved amounts for active employees with their current base salary plus recorded overtime. It will also add missing salaries.',
+    message: 'This will replace saved amounts for active employees with their current base salary plus recorded overtime. It skips salaries with separate overtime payments and adds missing salaries.',
     confirmLabel: 'Recalculate',
   })
   if (!ok || month !== currentMonth.value || isClosed.value) return
@@ -398,36 +451,26 @@ onMounted(loadData)
           </button>
         </div>
 
-        <!-- Salaries -->
-        <div v-if="salaryExpenses.length || (isAdmin && !isClosed && expenses.length)" class="mb-3">
-          <div class="flex items-center justify-between mb-2 px-1">
-            <p class="text-xs font-semibold text-gray-400 uppercase tracking-wider">Salaries</p>
-            <button
-              v-if="isAdmin && !isClosed"
-              type="button"
-              class="text-sm font-medium text-purple hover:underline py-2"
-              @click="handleRecalculateSalaries"
-            >Recalculate salaries</button>
-          </div>
-          <div class="bg-white rounded-xl shadow-soft overflow-hidden">
-            <div
-              v-for="exp in salaryExpenses"
-              :key="exp.id"
-              class="flex items-center justify-between px-4 py-3 border-b border-gray-100 last:border-0"
-            >
-              <p class="text-sm text-gray-900">{{ exp.description }}</p>
-              <button
-                v-if="isAdmin && !isClosed"
-                type="button"
-                @click="openAmountEditor(exp)"
-                class="min-h-[44px] -my-2 -mr-2 px-2 flex items-center gap-1.5 rounded-lg text-sm font-semibold text-gray-900 hover:bg-purple-50 hover:text-purple"
-                :aria-label="`Edit amount for ${exp.description}`"
-              >
-                {{ formatPrice(exp.amount) }} KES
-                <svg class="w-4 h-4 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 013 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
-              </button>
-              <p v-else class="text-sm font-semibold text-gray-900">{{ formatPrice(exp.amount) }} KES</p>
+        <SalarySection
+          v-if="salaryExpenses.length || (isAdmin && !isClosed && expenses.length)"
+          :rows="salaryRows"
+          :hourly-rate="payroll?.hourlyRate"
+          :editable="isAdmin && !isClosed"
+          :can-record="isAdmin && payroll?.payments != null && currentMonth <= todayEAT()"
+          @record="recordingOvertime = $event"
+          @edit="openAmountEditor($event.expense)"
+          @recalculate="handleRecalculateSalaries"
+        />
+
+        <div v-if="overtimeExpenses.length" class="mb-4">
+          <h3 class="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2 px-1">Overtime payments</h3>
+          <div v-for="exp in overtimeExpenses" :key="exp.id" class="flex flex-wrap gap-3 items-center bg-white shadow-soft p-4 rounded-xl mb-2 text-sm">
+            <div class="flex-1">
+              <p class="font-medium text-gray-900">{{ exp.description }}</p>
+              <p class="text-xs text-gray-500 mt-1">Paid {{ formatInstantDate(exp.paid_on) }}</p>
             </div>
+            <strong>{{ formatPrice(exp.amount) }} KES</strong>
+            <button v-if="isAdmin && !isClosed" class="min-h-[40px] px-3 rounded-lg text-red-600 bg-red-50" @click="handleDeleteExpense(exp.id)">Remove</button>
           </div>
         </div>
 
@@ -578,7 +621,7 @@ onMounted(loadData)
             <h3 class="text-lg font-bold text-gray-900 mb-2">Close {{ monthLabel }}?</h3>
             <p class="text-sm text-gray-500 mb-4">Reopen the month to make further edits.</p>
             <p class="text-xs text-blue-900 bg-blue-50 rounded-lg p-2 mb-4">
-              <template v-if="salaryExpenses.length">Closing keeps the saved salary amounts. To include new overtime, cancel and choose Recalculate salaries first.</template>
+              <template v-if="salaryExpenses.length">Closing keeps the saved salary amounts. You can still record outstanding overtime in a later open month.</template>
               <template v-else>No salaries are included in these expenses.</template>
             </p>
 
@@ -599,6 +642,11 @@ onMounted(loadData)
       </transition>
     </teleport>
 
+    <OvertimePaymentDialog
+      v-if="recordingOvertime && isAdmin" :row="recordingOvertime" :month="currentMonth"
+      @saved="paymentRecorded" @cancel="recordingOvertime = null"
+    />
+
     <!-- Edit amount sheet -->
     <Teleport to="body">
       <div
@@ -610,23 +658,45 @@ onMounted(loadData)
         @keydown.esc="editingExpense = null"
       >
         <div class="absolute inset-0 bg-black/50" @click="editingExpense = null" />
-        <form class="relative bg-white rounded-2xl shadow-strong w-full max-w-sm p-6" @submit.prevent="saveAmount">
-          <h3 id="edit-amount-title" class="text-lg font-bold text-gray-900">Edit amount</h3>
-          <p class="text-sm text-gray-500 mt-1 mb-4">{{ editingExpense.description }}</p>
+        <form class="relative bg-white rounded-2xl shadow-strong w-full max-w-sm max-h-[90dvh] overflow-y-auto p-6" @submit.prevent="saveAmount">
+          <h3 id="edit-amount-title" class="text-lg font-bold text-gray-900">{{ payment ? 'Edit payment' : 'Edit amount' }}</h3>
+          <p class="text-sm text-gray-500 mt-1 mb-4">{{ payment?.name || editingExpense.description }}</p>
+          <template v-if="payment?.due != null">
+            <div class="text-sm space-y-2 border-y border-gray-100 py-3 mb-4">
+              <p class="flex justify-between">Base salary <strong>{{ formatPrice(payment.base) }} KES</strong></p>
+              <p class="flex justify-between">Overtime hours <strong>{{ formatHours(payment.hours) }}</strong></p>
+              <p class="flex justify-between">Overtime earned <strong>{{ formatPrice(payment.earned) }} KES</strong></p>
+            </div>
+            <p v-if="payment.separatePaid" class="text-sm text-purple-800 mb-4">
+              {{ formatPrice(payment.separatePaid) }} KES of overtime was paid separately. Exclude it from both fields.
+            </p>
+            <label for="edit-overtime" class="block text-xs font-medium text-gray-500 mb-1">Overtime included in salary (KES)</label>
+            <input
+              id="edit-overtime" type="number" inputmode="decimal" min="0" step="0.01"
+              required :max="Math.max(0, payment.earned - payment.separatePaid).toFixed(2)" :value="editOvertime"
+              class="w-full rounded-xl border-gray-300 text-lg font-semibold py-2 px-4 focus:border-purple focus:ring-purple"
+              @input="setOvertimePaid"
+            />
+            <p class="text-xs text-gray-500 mt-1 mb-4">Entering overtime includes the full base salary in the total.</p>
+          </template>
           <label for="edit-amount" class="block text-xs font-medium text-gray-500 mb-1">
-            {{ editingExpense.type === 'salary' ? 'Amount paid' : 'Amount' }} (KES)
+            {{ payment ? 'Salary payment' : 'Amount' }} (KES)
           </label>
           <input
             id="edit-amount"
-            v-model="editAmount"
+            :max="payment?.separatePaid ? Math.max(payment.base, payment.totalEarned - payment.separatePaid).toFixed(2) : undefined"
+            :value="editAmount"
             type="number"
             inputmode="decimal"
             min="0"
             step="any"
             autofocus
-            @input="editError = ''"
+            @input="setTotalPaid"
             class="w-full rounded-xl border-gray-300 text-2xl font-bold py-3 px-4 focus:border-purple-500 focus:ring-purple-500"
           />
+          <div v-if="payment?.due != null" class="flex justify-between rounded-xl bg-amber-50 text-amber-800 font-semibold text-sm mt-4 px-3 py-3">
+            Overtime due <span>{{ formatPrice(payment.due) }} KES</span>
+          </div>
           <p v-if="editError" class="text-sm text-red-600 mt-2">{{ editError }}</p>
           <div class="flex gap-3 mt-6">
             <button type="button" @click="editingExpense = null" class="flex-1 min-h-[48px] bg-gray-100 text-gray-700 font-semibold rounded-xl hover:bg-gray-200">

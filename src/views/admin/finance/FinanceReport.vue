@@ -22,7 +22,7 @@ function formatMonthLabel(month) {
   return new Date(y, m - 1, 1).toLocaleDateString('en-KE', { month: 'short', year: 'numeric' })
 }
 
-// Items are either a 'YYYY-MM-DD' day (VR revenue) or a created_at timestamp.
+// Items are either a 'YYYY-MM-DD' day (VR revenue or overtime payment) or a created_at timestamp.
 function formatDate(value) {
   if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
     const [y, m, d] = value.split('-').map(Number)
@@ -68,7 +68,7 @@ const filteredItems = computed(() => {
       .filter((e) => e.type !== 'write_off')
       .map((e) => ({
         id: e.id,
-        date: e.created_at,
+        date: e.paid_on || e.created_at,
         type: e.type,
         description: e.description,
         amount: Number(e.amount),
@@ -82,7 +82,7 @@ const filteredItems = computed(() => {
       .filter((e) => e.type === 'write_off')
       .map((e) => ({
         id: e.id,
-        date: e.created_at,
+        date: e.paid_on || e.created_at,
         type: 'write_off',
         description: e.description,
         amount: Number(e.amount),
@@ -110,7 +110,7 @@ const filteredItems = computed(() => {
   }))
   const expItems = report.value.expenses.map((e) => ({
     id: e.id,
-    date: e.created_at,
+    date: e.paid_on || e.created_at,
     type: e.type,
     description: e.description,
     amount: Number(e.amount),
@@ -149,6 +149,7 @@ function typeLabel(type) {
     vr_revenue: 'VR Revenue',
     additional_income: 'Income',
     salary: 'Salary',
+    overtime: 'Overtime',
     recurring: 'Recurring',
     one_off: 'One-off',
     write_off: 'Write-off',
