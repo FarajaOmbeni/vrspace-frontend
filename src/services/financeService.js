@@ -135,7 +135,8 @@ export async function populateMonth(month) {
 /**
  * Brings a month's salary rows up to date with the overtime actually worked:
  * updates every active employee's salary row (overwriting manual edits) and
- * adds rows for employees who don't have one yet. Run before closing a month.
+ * adds rows for employees who don't have one yet. Only run on explicit
+ * confirmation. Closing a month must preserve the amounts actually paid.
  */
 export async function recalculateSalaries(month) {
   const { existingSalaries, salaryRows } = await loadMonthInputs(month)
