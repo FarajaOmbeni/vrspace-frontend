@@ -5,7 +5,7 @@ import { effectiveGross, ourShare, partnerDifference, financeTotals } from '../f
 import { formatTime, formatInstantDate } from '../format'
 import {
   isLateClockIn, closingTimeOn, hoursForDay, hourlyRateFrom,
-  overtimePay, sumAttendance, buildSalaryRows,
+  overtimePay, sumAttendance, buildSalaryRows, overtimeByEmployee, salaryBreakdown,
 } from '../payroll'
 
 describe('format', () => {
@@ -165,6 +165,25 @@ describe('payroll', () => {
       { total_hours: '8.5', overtime_hours: '0.5' },
       { total_hours: 9, overtime_hours: null },
     ])).toEqual({ days: 2, totalHours: 17.5, overtimeHours: 0.5 })
+  })
+
+  it('uses full shift precision and counts only the overtime portion of each payment', () => {
+    const payroll = {
+      hourlyRate: 400,
+      hours: overtimeByEmployee([
+        { employee_id: 'a', overtime_hours: '1.1234' },
+        { employee_id: 'a', overtime_hours: '35.3655' },
+        { employee_id: 'b', overtime_hours: '25.8301' },
+      ]),
+    }
+    const expense = { profile_id: 'a', profiles: { full_name: 'A', salary: '35000' } }
+    const calculate = (amount) => salaryBreakdown({ ...expense, amount }, payroll)
+    expect(calculate('40000')).toMatchObject({ hours: 36.4889, earned: 14596, paid: 5000, due: 9596 })
+    expect(calculate(34000)).toMatchObject({ paid: 0, due: 14596 })
+    expect(calculate(42000.25)).toMatchObject({ paid: 7000.25, due: 7595.75 })
+    expect(calculate(51000)).toMatchObject({ paid: 14596, due: 0, totalPaid: 51000 })
+    expect(salaryBreakdown({ amount: 500, profiles: null }, payroll).due).toBeUndefined()
+    expect(salaryBreakdown(expense, null).due).toBeUndefined()
   })
 
   it('builds salary rows with overtime', () => {

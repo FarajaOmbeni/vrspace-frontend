@@ -1,4 +1,5 @@
 import { supabase } from '@/lib/supabase'
+import { fetchAll } from '@/lib/fetchAll'
 import { monthRange } from '@/utils/date'
 import { ourShare, financeTotals, REVENUE_COLUMNS } from '@/utils/finance'
 import { buildSalaryRows, hourlyRateFrom } from '@/utils/payroll'
@@ -50,7 +51,7 @@ export async function toggleExpenseTemplateActive(id, isActive) {
 export async function listMonthlyExpenses(month) {
   const { data, error } = await supabase
     .from('monthly_expenses')
-    .select('*, profiles:profile_id(full_name)')
+    .select('*, profiles:profile_id(full_name, salary)')
     .eq('month', month)
     .order('type')
     .order('description')
@@ -73,18 +74,42 @@ export async function getExpense(id) {
   return { ...data, receipt_view_url: signed.receipt_url }
 }
 
+/** Use the same shifts and rate for display and explicit recalculation. */
+export async function getMonthlyOvertime(month) {
+  const { start, end } = monthRange(month)
+  const [settings, attendance, payments] = await Promise.all([
+    supabase.from('settings').select('value').eq('key', 'working_hours').maybeSingle(),
+    fetchAll(() => supabase.from('attendance')
+      .select('employee_id, overtime_hours', { count: 'exact' })
+      .gte('date', start).lte('date', end).not('clock_out', 'is', null)
+      .order('id')),
+    fetchAll(() => supabase.from('monthly_expenses')
+      .select('id, salary_expense_id, paid_on, amount', { count: 'exact' })
+      .eq('type', 'overtime').eq('earned_month', month)
+      .order('paid_on').order('id')),
+  ])
+  if (settings.error) throw settings.error
+  return { attendance, payments, hourlyRate: hourlyRateFrom(settings.data?.value) }
+}
+
+// The database derives the expense month and description from the date and salary.
+export async function recordOvertimePayment({ id, salaryId, paidOn, amount, due }) {
+  const { error } = await supabase.from('monthly_expenses').insert({
+    id, type: 'overtime', salary_expense_id: salaryId, paid_on: paidOn,
+    amount, overtime_due_before: due,
+  })
+  if (error) throw error
+}
+
 /** Everything needed to work out a month's recurring + salary rows. */
 async function loadMonthInputs(month) {
-  const { start, end } = monthRange(month)
-
-  const [settingsRes, templatesRes, employeesRes, existingRes, attendanceRes] = await Promise.all([
-    supabase.from('settings').select('value').eq('key', 'working_hours').maybeSingle(),
+  const [overtime, templatesRes, employeesRes, existingRes] = await Promise.all([
+    getMonthlyOvertime(month),
     supabase.from('expense_templates').select('*').eq('is_active', true),
     supabase.from('profiles').select('id, full_name, salary').eq('is_active', true).gt('salary', 0),
     supabase.from('monthly_expenses').select('id, template_id, profile_id, type, amount, description').eq('month', month),
-    supabase.from('attendance').select('employee_id, overtime_hours').gte('date', start).lte('date', end).not('clock_out', 'is', null),
   ])
-  for (const res of [settingsRes, templatesRes, employeesRes, existingRes, attendanceRes]) {
+  for (const res of [templatesRes, employeesRes, existingRes]) {
     if (res.error) throw res.error
   }
 
@@ -92,12 +117,12 @@ async function loadMonthInputs(month) {
   return {
     templates: templatesRes.data || [],
     existing,
+    salariesWithPayments: new Set(overtime.payments.map((p) => p.salary_expense_id)),
     existingSalaries: existing.filter((e) => e.type === 'salary'),
     salaryRows: buildSalaryRows({
       month,
       employees: employeesRes.data || [],
-      attendance: attendanceRes.data || [],
-      hourlyRate: hourlyRateFrom(settingsRes.data?.value),
+      ...overtime,
     }),
   }
 }
@@ -134,18 +159,19 @@ export async function populateMonth(month) {
 
 /**
  * Brings a month's salary rows up to date with the overtime actually worked:
- * updates every active employee's salary row (overwriting manual edits) and
+ * skips salaries with separate payments, overwrites other manual edits and
  * adds rows for employees who don't have one yet. Only run on explicit
  * confirmation. Closing a month must preserve the amounts actually paid.
  */
 export async function recalculateSalaries(month) {
-  const { existingSalaries, salaryRows } = await loadMonthInputs(month)
+  const { existingSalaries, salaryRows, salariesWithPayments } = await loadMonthInputs(month)
   const existingByProfile = Object.fromEntries(existingSalaries.map((e) => [e.profile_id, e]))
 
   const toInsert = []
   const toUpdate = []
   for (const row of salaryRows) {
     const current = existingByProfile[row.profile_id]
+    if (current && salariesWithPayments.has(current.id)) continue
     if (!current) {
       toInsert.push(row)
     } else if (Number(current.amount) !== row.amount || current.description !== row.description) {
