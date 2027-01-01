@@ -40,7 +40,7 @@ beforeEach(async () => {
     description: 'Amina - Salary (5h 0m OT = +2,000 KES)', amount: 22000,
   }
   finance.getMonthlyOvertime.mockResolvedValue({
-    attendance: [{ employee_id: 'a', overtime_hours: '5.0000' }], hourlyRate: 400,
+    attendance: [{ employee_id: 'a', overtime_hours: '5.0000' }], hourlyRate: 400, payments: [],
   })
   confirm.mockResolvedValue(true)
   finance.getMonthStatus.mockImplementation(async () => ({ month, is_closed: closed }))
@@ -256,6 +256,18 @@ describe('monthly salary amounts', () => {
     finance.listMonthlyExpenses.mockResolvedValue(employees.slice(0, 4))
     await click('Close Month')
     expect(document.querySelectorAll('.card')).toHaveLength(4)
+  })
+
+  it('shows balances without offering separate payments before migration 020', async () => {
+    finance.getMonthlyOvertime.mockResolvedValue({
+      attendance: [{ employee_id: 'a', overtime_hours: 6 }], hourlyRate: 400, payments: null,
+    })
+    await click('Close Month')
+    await click('Cancel')
+    expect(document.querySelector('.balance').textContent).toContain('400 KES')
+    expect(document.querySelector('.record')).toBeNull()
+    await click('Edit pay')
+    expect(document.querySelector('#edit-amount').value).toBe('22000')
   })
 
   it('keeps saved amounts visible when attendance cannot be loaded', async () => {

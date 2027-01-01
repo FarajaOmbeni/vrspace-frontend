@@ -86,7 +86,12 @@ export async function getMonthlyOvertime(month) {
     fetchAll(() => supabase.from('monthly_expenses')
       .select('id, salary_expense_id, paid_on, amount', { count: 'exact' })
       .eq('type', 'overtime').eq('earned_month', month)
-      .order('paid_on').order('id')),
+      .order('paid_on').order('id')).catch((error) => {
+      // The frontend can deploy before migration 020 is run by hand.
+      // Never treat a failed read of existing payment history as zero paid.
+      if (error.code === '42703' && error.message.includes('monthly_expenses.salary_expense_id')) return null
+      throw error
+    }),
   ])
   if (settings.error) throw settings.error
   return { attendance, payments, hourlyRate: hourlyRateFrom(settings.data?.value) }
@@ -117,7 +122,7 @@ async function loadMonthInputs(month) {
   return {
     templates: templatesRes.data || [],
     existing,
-    salariesWithPayments: new Set(overtime.payments.map((p) => p.salary_expense_id)),
+    salariesWithPayments: new Set(overtime.payments?.map((p) => p.salary_expense_id)),
     existingSalaries: existing.filter((e) => e.type === 'salary'),
     salaryRows: buildSalaryRows({
       month,

@@ -456,7 +456,7 @@ onMounted(loadData)
           :rows="salaryRows"
           :hourly-rate="payroll?.hourlyRate"
           :editable="isAdmin && !isClosed"
-          :can-record="isAdmin && currentMonth <= todayEAT()"
+          :can-record="isAdmin && payroll?.payments != null && currentMonth <= todayEAT()"
           @record="recordingOvertime = $event"
           @edit="openAmountEditor($event.expense)"
           @recalculate="handleRecalculateSalaries"
